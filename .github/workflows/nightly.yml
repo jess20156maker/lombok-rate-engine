@@ -5,6 +5,8 @@
 #   collect   Airbnb calendars, booking changes, watchlist prices
 #   prices    Airbnb prices for every date in the next 6 months, split 6 ways
 #   booking   Booking.com for the same dates, split 3 ways
+#   retry-1/2 any Airbnb dates still missing, on a fresh machine (Airbnb gives some
+#             data centres no results); seconds when nothing is missing
 #   finish    retire stale places, match cross-listed places, pack old price days
 #   announce  comment the day's new villas on the pinned "New villas" issue (emails the owner)
 name: Nightly collection
@@ -34,7 +36,12 @@ jobs:
   collect:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      date: ${{ steps.day.outputs.date }}
     steps:
+      # The Lombok day this run belongs to, for the retries (they may start after midnight).
+      - id: day
+        run: echo "date=$(TZ=Asia/Makassar date +%F)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -86,8 +93,43 @@ jobs:
         env:
           BOOKING_FORCE: ${{ inputs.force_booking || false }}
 
+  retry-1:
+    needs: [collect, prices]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      missing: ${{ steps.prices.outputs.missing }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - id: prices
+        run: npm run prices -- --date "$DAY"
+        env:
+          DAY: ${{ needs.collect.outputs.date }}
+
+  retry-2:
+    needs: [collect, retry-1]
+    if: ${{ !cancelled() && needs.retry-1.outputs.missing != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run prices -- --date "$DAY"
+        env:
+          DAY: ${{ needs.collect.outputs.date }}
+
   finish:
-    needs: [collect, prices, booking]
+    needs: [collect, prices, booking, retry-1, retry-2]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -102,6 +144,8 @@ jobs:
 
   announce:
     needs: finish
+    # Without this GitHub skips the job whenever any earlier one was skipped (retry-2 usually is) or failed.
+    if: ${{ !cancelled() && needs.finish.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

@@ -4,8 +4,13 @@
 //
 //   npm run prices                  all dates, one machine
 //   npm run prices -- --shard 2/6   the 2nd of 6 shares (dates where index % 6 == 1)
+//   npm run prices -- --date 2026-12-14   the collection day to fill in (default: today in Lombok)
+//
+// Dates already collected are skipped, so running it again fills only the gaps.
+// On GitHub it reports how many dates are still missing as the step output "missing".
 
 import "dotenv/config";
+import { appendFileSync } from "node:fs";
 import { MARKET, PRICE_SAMPLE, type BBox } from "../config.js";
 import { nearestArea } from "../lib/geo.js";
 import { searchAll } from "../airbnb/client.js";
@@ -17,7 +22,14 @@ const shardArg = args.includes("--shard") ? args[args.indexOf("--shard") + 1] : 
 const [shardNo, shardCount] = shardArg.split("/").map(Number);
 if (!(shardNo >= 1 && shardNo <= shardCount)) throw new Error(`Bad --shard ${shardArg}; use e.g. 2/6`);
 
-const date = today();
+// A run that starts late can cross midnight in Lombok; --date keeps it on the day it began.
+const dateArg = args.includes("--date") ? args[args.indexOf("--date") + 1] : "";
+if (dateArg && !/^\d{4}-\d{2}-\d{2}$/.test(dateArg)) throw new Error(`Bad --date ${dateArg}; use YYYY-MM-DD`);
+const date = dateArg || today();
+
+// Airbnb serves some data centres (GitHub's canadaeast) a page without results, so
+// every search fails. After this many failures in a row, leave the rest to another machine.
+const MAX_FAILURES_IN_A_ROW = 15;
 
 export function sampleCheckins(from: string): string[] {
   const { denseDays, denseStep, sparseUntilDays, sparseStep } = PRICE_SAMPLE;
@@ -48,6 +60,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const fresh = new Map<string, Awaited<ReturnType<typeof searchAll>>["listings"][number]>();
   const inMarket = (l: { lat: number; lng: number }) =>
     l.lat <= MARKET.north && l.lat >= MARKET.south && l.lng <= MARKET.east && l.lng >= MARKET.west;
+  let failuresInARow = 0;
+  let missing = mine.length;
   for (const checkin of mine) {
     const checkout = addDays(checkin, nights);
     const found = new Map<string, { total: number; nightly: number | null }>();
@@ -55,6 +69,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     for (const tile of tiles as BBox[]) {
       try {
         const { listings } = await searchAll(tile, { checkin, checkout });
+        failuresInARow = 0;
         for (const l of listings) {
           if (!everIds.has(l.id) && inMarket(l)) {
             fresh.set(l.id, l);
@@ -68,6 +83,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       } catch (err) {
         complete = false;
         console.warn(`  ${checkin}: a tile failed: ${(err as Error).message}`);
+        if (++failuresInARow >= MAX_FAILURES_IN_A_ROW) break;
       }
     }
     await upsert(
@@ -84,9 +100,17 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       })),
     );
     // Only a fully searched date counts as done, so a gap really means "not open".
-    if (complete) await upsert("price_sample_dates", ["snapshot_date", "platform", "checkin"], [{ snapshot_date: date, platform: "airbnb", checkin }]);
+    if (complete) {
+      await upsert("price_sample_dates", ["snapshot_date", "platform", "checkin"], [{ snapshot_date: date, platform: "airbnb", checkin }]);
+      missing--;
+    }
     console.log(`  ${checkin}: ${found.size} places priced${complete ? "" : " (incomplete)"}`);
+    if (failuresInARow >= MAX_FAILURES_IN_A_ROW) {
+      console.warn(`::warning::Airbnb returned nothing ${failuresInARow} times in a row; stopping this machine early.`);
+      break;
+    }
   }
+  console.log(`${mine.length - missing} of ${mine.length} dates collected, ${missing} still missing`);
   if (fresh.size) {
     await upsert(
       "listings",
@@ -121,5 +145,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         where l.platform = 'airbnb' and l.id = v.id and l.rating is distinct from v.rating`,
       [[...ratings.keys()], [...ratings.values()]],
     );
+  // Last, so a crash above leaves it unset and the next machine still takes over.
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `missing=${missing}\n`);
   await db.end();
 }

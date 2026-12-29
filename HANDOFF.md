@@ -86,9 +86,11 @@ one-word name plus same bedrooms, or within 25 m with same bedrooms. Results in 
 
 ## Monitoring
 - `.github/workflows/health.yml` (03:00 + 09:00 UTC): `npm run health` (checks in `src/lib/health.ts`, tested in
-  `health.test.ts`), re-runs the nightly job if collection is missing, opens/closes a `health`-labelled GitHub issue
-  (emails the owner), and re-enables the schedules. Results in `health_checks`; `/collection` shows them; the header shows
+  `health.test.ts`), re-runs the nightly job if collection is late or incomplete (alerting only if it is still not in
+  at the next check; `verdict()`), opens/closes a `health`-labelled GitHub issue for problems (emails the owner), and re-enables the schedules. Results in `health_checks`; `/collection` shows them; the header shows
   a red badge on failure or if checks stop. `/api/health` is public (pass/fail only).
+- Airbnb returns pages without results to GitHub machines in `canadaeast`. `prices` stops after 15 failures in a row and
+  the nightly `retry-1`/`retry-2` jobs collect the missing dates from fresh machines before `finish` re-prices.
 - `.github/workflows/test.yml`: tests + type-checks on every push.
 - Daily new villas: the nightly `announce` job runs `npm run new-villas` (`src/jobs/new-villas.ts`), which lists active
   places not yet in `listing_announcements` and comments them on the pinned issue #3 "New villas in south Lombok"

@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runHealth } from "./health.js";
+import { runHealth, verdict } from "./health.js";
 import type { Query } from "./sql.js";
 
 // 20:00 UTC on 7 Oct = 04:00 on 8 Oct in Lombok (yesterday's data still counts);
@@ -91,4 +91,28 @@ test("the villa not re-priced, or priced outside its limits, fails", async () =>
 
 test("the new-listings sweep stopping fails", async () => {
   assert.deepEqual(await failed({ ...good, listingsSeen: "2026-10-04" }), ["Listings up to date"]);
+});
+
+const late: World = { ...good, air: good.air!.slice(1), booking: good.booking!.slice(1), calendars: good.calendars!.slice(1) };
+const checks = async (w: World) => (await runHealth(fake(w), AFTERNOON)).checks;
+const hoursAgo = (h: number) => new Date(AFTERNOON.getTime() - h * 3600_000);
+
+test("late or incomplete collection is re-run quietly first", async () => {
+  const passed = { ok: true, healed: null, checked_at: hoursAgo(9) };
+  assert.equal(verdict(await checks(good), passed, AFTERNOON), "healthy");
+  assert.equal(verdict(await checks(late), passed, AFTERNOON), "waiting");
+  assert.equal(verdict(await checks(late), undefined, AFTERNOON), "waiting");
+  const short: World = { ...good, air: [["2026-10-08", 150, 800], ["2026-10-07", 180, 830]] };
+  assert.equal(verdict(await checks(short), passed, AFTERNOON), "waiting");
+});
+
+test("collection still missing after a re-run raises the alarm", async () => {
+  const rerun = (h: number) => ({ ok: false, healed: "nightly", checked_at: hoursAgo(h) });
+  assert.equal(verdict(await checks(late), rerun(6), AFTERNOON), "alert");
+  assert.equal(verdict(await checks(late), rerun(1), AFTERNOON), "waiting"); // the re-run may still be going
+});
+
+test("any other problem raises the alarm at once, even on a late day", async () => {
+  assert.equal(verdict(await checks({ ...late, outside: 3 }), undefined, AFTERNOON), "alert");
+  assert.equal(verdict(await checks({ ...good, air: [["2026-10-08", 180, 200], ["2026-10-07", 180, 830]] }), undefined, AFTERNOON), "alert");
 });

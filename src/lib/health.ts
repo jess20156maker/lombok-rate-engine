@@ -18,6 +18,27 @@ function lombok(now: Date) {
 const addDays = (d: string, n: number) => new Date(Date.parse(d) + n * DAY).toISOString().slice(0, 10);
 const str = (v: unknown) => (v instanceof Date ? v.toISOString().slice(0, 10) : v == null ? null : String(v).slice(0, 10));
 
+/** A check that failed only because collection is late or incomplete, which a re-run fixes. */
+export const collectionStale = (c: Check) =>
+  !c.ok && /^(Airbnb|Booking\.com)/.test(c.name) && /last collected|never collected|dates searched/.test(c.detail);
+
+const RERUN_HOURS = 2; // a re-run takes about 35 minutes; give it plenty of room
+
+/**
+ * What to do about a finished check:
+ *   healthy  all passed
+ *   waiting  only collection is late or incomplete: re-run it and look again next time
+ *   alert    anything else is wrong, or collection is still not in after a re-run
+ */
+export function verdict(checks: Check[], previous: { ok: boolean; healed: string | null; checked_at: Date | string } | undefined, now = new Date()) {
+  const bad = checks.filter((c) => !c.ok);
+  if (!bad.length) return "healthy";
+  if (!bad.every(collectionStale)) return "alert";
+  const alreadyRerun =
+    !!previous && !previous.ok && !!previous.healed && now.getTime() - new Date(previous.checked_at).getTime() >= RERUN_HOURS * 3600_000;
+  return alreadyRerun ? "alert" : "waiting";
+}
+
 export async function runHealth(q: Query, now = new Date()): Promise<Health> {
   const { date: today, hour } = lombok(now);
   // The nightly run starts 01:00 Lombok but GitHub often starts it hours late;
