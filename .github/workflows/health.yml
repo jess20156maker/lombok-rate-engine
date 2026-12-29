@@ -2,9 +2,10 @@
 #
 # Checks today's Airbnb and Booking.com data is in, complete and believable, the
 # villa was re-priced, and the website is up behind its password and reading the
-# database. If collection is missing it re-runs the nightly job itself. Any
-# problem opens a GitHub issue (which emails the repo owner); the issue closes
-# itself once a later check passes.
+# database. If collection is late or incomplete it re-runs the nightly job itself
+# and only raises the alarm if the data is still not in at the next check. Any
+# other problem opens a GitHub issue at once (which emails the repo owner); the
+# issue closes itself once a later check passes.
 name: Health check
 
 on:
@@ -76,7 +77,7 @@ jobs:
           exit 1
 
       - name: Close the alert once healthy
-        if: steps.health.outcome == 'success'
+        if: steps.health.outputs.state == 'healthy'
         run: |
           for n in $(gh issue list --label health --state open --json number -q '.[].number'); do
             gh issue close "$n" --comment "Fixed: all checks passed on $(date -u '+%F %H:%M') UTC."

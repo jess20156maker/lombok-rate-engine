@@ -1,6 +1,8 @@
 // Twice-daily proof that everything is working (.github/workflows/health.yml).
 // Checks the data, the villa's prices and the live website, saves the result,
 // and exits with an error if anything is wrong so GitHub raises the alarm.
+// Collection that is merely late or incomplete is re-run quietly first; the
+// alarm is raised only if it is still not in at the next check.
 //
 //   npm run health
 //
@@ -8,9 +10,9 @@
 // health-heal.txt naming the job to re-run.
 
 import "dotenv/config";
-import { writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { db } from "../lib/db.js";
-import { runHealth, type Check } from "../lib/health.js";
+import { collectionStale, runHealth, verdict, type Check } from "../lib/health.js";
 
 const q = (text: string, params?: unknown[]) => db.query(text, params);
 const SITE = process.env.SITE_URL ?? "https://lombok-rate-engine.vercel.app";
@@ -42,21 +44,22 @@ async function site(): Promise<Check[]> {
 health.checks.push(...(await site()));
 health.ok = health.checks.every((c) => c.ok);
 
-const collectionStale = health.checks.some(
-  (c) => !c.ok && /^(Airbnb|Booking\.com)/.test(c.name) && /last collected|never collected|dates searched/.test(c.detail),
-);
-if (collectionStale) writeFileSync("health-heal.txt", "nightly");
+const stale = health.checks.some(collectionStale);
+const { rows: earlier } = await q("select ok, healed, checked_at from health_checks order by checked_at desc limit 1");
+const state = verdict(health.checks, earlier[0]);
+if (stale) writeFileSync("health-heal.txt", "nightly");
 
 const line = (c: Check) => `| ${c.ok ? (c.warn ? "⚠️" : "✅") : "❌"} | ${c.name} | ${c.detail} |`;
 const report = [
-  health.ok ? "**All checks passed.**" : "**Something needs attention.**",
+  { healthy: "**All checks passed.**", waiting: "**Waiting for today's collection.**", alert: "**Something needs attention.**" }[state],
   "",
   `Checked ${health.checkedAt.slice(0, 16).replace("T", " ")} UTC (Lombok date ${health.today}).`,
   "",
   "| | Check | Result |",
   "|---|---|---|",
   ...health.checks.map(line),
-  collectionStale ? "\nCollection looked stale or incomplete, so the nightly collection was started again automatically." : "",
+  stale ? "\nCollection looked late or incomplete, so it is being re-run automatically (unless a run is already going)." : "",
+  state === "waiting" ? "\nNo alert sent: one goes out only if it is still not in at the next check." : "",
 ].join("\n");
 writeFileSync("health-report.md", report);
 console.log(report);
@@ -64,7 +67,8 @@ console.log(report);
 await q("insert into health_checks (ok, checks, healed) values ($1, $2, $3)", [
   health.ok,
   JSON.stringify(health.checks),
-  collectionStale ? "nightly" : null,
+  stale ? "nightly" : null,
 ]);
 await db.end();
-process.exitCode = health.ok ? 0 : 1;
+if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `state=${state}\n`);
+process.exitCode = state === "alert" ? 1 : 0;
